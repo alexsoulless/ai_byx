@@ -21,11 +21,10 @@ class FallbackLogger(CustomLogger):
 
     @staticmethod
     def _log_fallback(outcome: str, original_model_group: str, kwargs: dict, error: Exception) -> None:
-        metadata = kwargs.get("metadata") or {}
-        correlation = metadata.get("spend_logs_metadata") or kwargs.get("litellm_metadata")
+        correlation = kwargs.get("litellm_metadata")
         if not isinstance(correlation, dict):
-            correlation = {}
-        session_id = kwargs.get("litellm_session_id") or metadata.get("session_id") or correlation.get("session_id")
+            return
+        session_id = correlation.get("session_id")
         if not isinstance(session_id, str):
             return
         logger.info("litellm_fallback %s", json.dumps({

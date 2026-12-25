@@ -20,6 +20,7 @@ from aiogram.types import Chat, Message, MessageEntity, ReplyKeyboardRemove, Use
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_litellm import ChatLiteLLMRouter
 from langfuse import Langfuse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from litellm import ServiceUnavailableError
@@ -149,7 +150,16 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_telegram_trace_matches_litellm_session_for_every_model_call(self):
         path = self.path.with_suffix(".yaml")
-        path.write_text("model_list: [{model_name: primary}]\nrouter_settings: {}\n", encoding="utf-8")
+        path.write_text(
+            "model_list:\n"
+            "  - model_name: primary\n"
+            "    litellm_params:\n"
+            "      model: openai/gpt-4o\n"
+            "      api_base: http://provider.invalid/v1\n"
+            "      api_key: mock-key\n"
+            "router_settings: {num_retries: 0}\n",
+            encoding="utf-8",
+        )
         settings = Settings(
             _env_file=None,
             telegram_bot_token="123:unit-test",
@@ -159,8 +169,6 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             langfuse_secret_key="sk-lf-test",
             litellm_config=path,
             litellm_model="primary",
-            litellm_api_base="http://litellm.invalid/v1",
-            litellm_api_key="mock-key",
         )
         exporter = InMemorySpanExporter()
         client = Langfuse(
@@ -173,6 +181,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         with patch("app.tracing.Langfuse", return_value=client):
             _, callback = create_langfuse(settings)
         model = create_chat_model(settings)
+        self.assertIsInstance(model, ChatLiteLLMRouter)
         self.service = self.make_service(model=model, callbacks=[callback], langfuse=client)
         requests: list[httpx.Request] = []
 
@@ -208,6 +217,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(httpx.AsyncClient, "send", autospec=True, side_effect=send),
             patch.object(bot.session, "make_request", new=AsyncMock(return_value=message)),
+            patch.object(model.router, "acompletion", wraps=model.router.acompletion) as completion,
         ):
             with patch.object(
                 ConversationRepository, "_new_id", return_value=f"telegram:101:101:{legacy_session}",
@@ -235,19 +245,18 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             for span in spans if span.name == "telegram-turn"
         }
         calls_by_message: dict[str, list[int]] = {}
-        for request in requests:
+        for request, call in zip(requests, completion.call_args_list, strict=True):
             body = json.loads(request.content)
-            metadata = json.loads(request.headers["x-litellm-spend-logs-metadata"])
+            metadata = call.kwargs["litellm_metadata"]
             message_id = metadata["message_id"]
             user_id, username = ("202", "test_admin") if message_id == "telegram:202:1" else ("101", "test_driver")
-            self.assertEqual(str(request.url), "http://litellm.invalid/v1/chat/completions")
-            self.assertEqual(request.headers["x-litellm-customer-id"], user_id)
-            self.assertEqual(request.headers["x-litellm-tags"], f"telegram_username:{username}")
-            self.assertEqual(metadata["telegram_username"], username)
-            self.assertEqual(metadata["prompt_version"], PROMPT_VERSION)
+            self.assertEqual(str(request.url), "http://provider.invalid/v1/chat/completions")
             turn = turns[message_id]
+            self.assertEqual(turn.attributes["user.id"], user_id)
+            self.assertEqual(json.loads(turn.attributes["langfuse.trace.metadata.telegram_username"]), username)
+            self.assertEqual(json.loads(turn.attributes["langfuse.trace.metadata.prompt_version"]), PROMPT_VERSION)
             self.assertEqual(metadata["langfuse_trace_id"], f"{turn.context.trace_id:032x}")
-            self.assertEqual(body["litellm_session_id"], turn.attributes["session.id"])
+            self.assertEqual(metadata["session_id"], turn.attributes["session.id"])
             if message_id == "telegram:101:2":
                 self.assertIn("Найди рейсы", [item["content"] for item in body["messages"] if item["role"] == "user"])
             calls_by_message.setdefault(message_id, []).append(metadata["model_call"])

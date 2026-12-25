@@ -108,18 +108,6 @@ def _create_chat_model_from_config(settings: Settings) -> BaseChatModel:
     if not primary_model:
         primary_model = next((name for rule in fallbacks for name in rule if name != "*"), None)
 
-    if settings.litellm_api_base:
-        if not settings.litellm_api_key:
-            raise ValueError("Укажите LITELLM_API_KEY для LiteLLM Proxy")
-        return _ChatLiteLLMWithResponseModel(
-            model=f"litellm_proxy/{primary_model or config['model_list'][0]['model_name']}",
-            api_base=settings.litellm_api_base,
-            api_key=settings.litellm_api_key.get_secret_value(),
-            temperature=None,
-            request_timeout=settings.request_timeout_seconds,
-            max_retries=0,
-        )
-
     for deployment in config["model_list"]:
         params = deployment["litellm_params"]
         if params["model"].startswith("gemini/") and params.get("api_key") in (

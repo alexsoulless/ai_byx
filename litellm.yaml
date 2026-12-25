@@ -128,9 +128,6 @@ model_list:
       api_base: https://polza.ai/api/v1
       api_key: os.environ/POLZAAI_API_KEY
 
-litellm_settings:
-  callbacks: [app.llm.fallback_logging.fallback_logger]
-
 router_settings:
   optional_pre_call_checks:
     - enforce_model_rate_limits

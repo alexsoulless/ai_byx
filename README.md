@@ -21,11 +21,13 @@ Copy-Item .env.example .env
 
 ```dotenv
 GEMINI_API_KEY=ваш_ключ
+POLZAAI_API_KEY=ваш_ключ_Polza.ai
 TELEGRAM_BOT_TOKEN=токен_от_BotFather
 DRIVER_TELEGRAM_USERNAME=driver_username
 ADMIN_TELEGRAM_USERNAME=admin_username
 LANGFUSE_PUBLIC_KEY=pk-lf-...
 LANGFUSE_SECRET_KEY=sk-lf-...
+LITELLM_CONFIG=litellm.yaml
 ```
 
 Укажите два разных Telegram username водителя и администратора, например
@@ -37,7 +39,7 @@ LANGFUSE_SECRET_KEY=sk-lf-...
 имеют приоритет над `.env`. Для Gemini также поддерживается `GOOGLE_API_KEY`.
 
 ```powershell
-uv run main.py
+uv run --env-file .env main.py
 ```
 
 Откройте личный чат с ботом и нажмите «Старт» либо сразу отправьте рабочее сообщение.
@@ -46,13 +48,17 @@ uv run main.py
 
 ## LiteLLM
 
-LiteLLM SDK работает в процессе бота при каждом запуске. По умолчанию бот берёт
-модель из `GEMINI_MODEL` и ключ из `GEMINI_API_KEY` или `GOOGLE_API_KEY`.
-При первом запросе LiteLLM может скачать словарь токенизатора с `openaipublic.blob.core.windows.net`.
+LiteLLM Router работает в процессе бота и читает модели, лимиты и порядок резерва
+из `litellm.yaml`. Отдельный контейнер LiteLLM, веб-интерфейс и Postgres не требуются.
+Ключи Gemini и Polza.ai для этой цепочки берутся из `.env`.
+При переходе с LiteLLM Proxy удалите из `.env` его `LITELLM_API_BASE` и виртуальный ключ,
+а если `LITELLM_CONFIG` ещё не задан, укажите `LITELLM_CONFIG=litellm.yaml`.
 
-Для другой модели задайте `LITELLM_MODEL` в формате `провайдер/модель` и, если нужен,
-`LITELLM_API_KEY`. У выбранной модели должна быть поддержка вызова инструментов (tool calling).
-Для своего API задайте `LITELLM_API_BASE`. Настройка `TEMPERATURE` применяется к моделям,
+Для запуска с одной моделью уберите `LITELLM_CONFIG`. Тогда бот использует
+`GEMINI_MODEL` и ключ `GEMINI_API_KEY` или `GOOGLE_API_KEY`. Для другого провайдера
+задайте `LITELLM_MODEL` в формате `провайдер/модель` и, если нужен, `LITELLM_API_KEY`.
+У модели должна быть поддержка вызова инструментов (tool calling). Для своего API в
+этом режиме можно задать `LITELLM_API_BASE`. Настройка `TEMPERATURE` применяется к моделям,
 которые поддерживают этот параметр в LiteLLM.
 
 ### Несколько моделей и квоты
@@ -155,39 +161,20 @@ docker compose logs -f bot
 его прежнее имя в `COMPOSE_PROJECT_NAME`, а имя существующего файла базы в `BOT_DB_FILENAME`.
 Compose подключит прежние тома, а бот и SQLite Web откроют один и тот же файл.
 
-### Логи запросов в LiteLLM Proxy
+### Логи переходов на резервные модели
 
-В `data/litellm/.env` задайте `LITELLM_MASTER_KEY` и `LITELLM_SALT_KEY` для Proxy.
-В админке LiteLLM выпустите отдельный виртуальный ключ типа **AI APIs** с доступом
-ко всем моделям в цепочке и сохраните его в том же файле как `LITELLM_BOT_KEY`.
-Compose передаёт боту этот ключ как `LITELLM_API_KEY` и требует его при запуске.
-Храните `LITELLM_MASTER_KEY` только в `data/litellm/.env`. Корневой `.env`
-передаётся в контейнер бота целиком.
-
-Запустите бота и Proxy вместе.
+LiteLLM пишет переходы на резервные модели в лог процесса бота. Например, для сообщения
+`telegram:123456:42` в Docker:
 
 ```powershell
-docker compose --env-file .env --env-file data/litellm/.env -f docker-compose.yml -f docker-compose.litellm.yml up -d --build
-```
-
-Бот берёт имя основной модели из `litellm.yaml` и отправляет запрос в Proxy.
-Proxy применяет настройки резерва из того же файла и пишет логи запросов в Postgres.
-В **Logs → Sessions** интерфейса Proxy (`http://localhost:4000/ui` при порте по умолчанию)
-найдите тот же Session ID, что и в Langfuse. В `spend_logs_metadata` есть `message_id`
-конкретной реплики, `langfuse_trace_id` и номер вызова модели `model_call` в этой реплике.
-
-История переходов на резервные модели хранится в логах LiteLLM. Например, для сообщения
-`telegram:123456:42`:
-
-```powershell
-docker compose --env-file .env --env-file data/litellm/.env -f docker-compose.yml -f docker-compose.litellm.yml logs litellm 2>&1 |
-    Select-String 'litellm_fallback.*"message_id": "telegram:123456:42"'
+docker compose logs bot 2>&1 | Select-String 'litellm_fallback.*"message_id": "telegram:123456:42"'
 ```
 
 Каждое событие `litellm_fallback` содержит исходную и резервную модели, результат перехода,
-тип ошибки, вызвавшей переход, и `litellm_call_id` вызова Proxy. При вложенных переходах
+тип ошибки и ID вызова LiteLLM. Поля `session_id`, `message_id`, `langfuse_trace_id` и `model_call`
+связывают событие с конкретным вызовом модели в Langfuse. При вложенных переходах
 `fallback_depth` показывает глубину, а `outcome` — результат всей ветки, включая её
-резервные модели. С локальным LiteLLM Router эти события пишутся в лог процесса бота.
+резервные модели.
 
 ## Что работает
 
@@ -258,7 +245,7 @@ Telegram показывает общее сообщение об ошибке. �
 
 ## Langfuse Cloud
 
-При запуске в Docker и через `uv run main.py` бот отправляет трассы
+При запуске в Docker и через `uv run --env-file .env main.py` бот отправляет трассы
 в облачный проект Langfuse. Он использует существующие `LANGFUSE_PUBLIC_KEY`
 и `LANGFUSE_SECRET_KEY` из `.env`. Адрес по умолчанию — `https://cloud.langfuse.com`.
 Для проекта в другом регионе задайте его адрес в `LANGFUSE_BASE_URL`.
