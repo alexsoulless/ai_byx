@@ -228,7 +228,7 @@ class AgentService:
                     "langfuse_session_id": session_id,
                     "langfuse_user_id": str(actor.user_id),
                 },
-                run_name="ai-6yx",
+                run_name="ai_byx",
             )
             trace = (
                 self._langfuse.start_as_current_observation(name="telegram-turn", input=text)
@@ -236,7 +236,7 @@ class AgentService:
             )
             attributes = (
                 propagate_attributes(
-                    trace_name="ai-6yx", session_id=session_id, user_id=str(actor.user_id), metadata=trace_metadata,
+                    trace_name="ai_byx", session_id=session_id, user_id=str(actor.user_id), metadata=trace_metadata,
                 )
                 if self._langfuse is not None else nullcontext()
             )

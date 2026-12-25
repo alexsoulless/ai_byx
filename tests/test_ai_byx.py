@@ -39,10 +39,10 @@ from app.bot.handlers import (
 )
 from app.bot.replies import ReplyDelivery
 from app.config import Settings
-from app.llm.agents import create_freight_agent
+from app.llm.agents import create_ai_byx_agent
 from app.llm.llm import AgentService, create_chat_model
 from app.llm.prompts import PROMPT_VERSION
-from app.llm.tools import create_freight_tools
+from app.llm.tools import create_ai_byx_tools
 from app.models import LLMReply, TripFields
 from app.repositories import ConversationRepository, Database, TripRepository
 from app.tracing import create_langfuse
@@ -77,11 +77,11 @@ def tool_call(name: str, args: dict, call_id: str = "call-1") -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
-class FreightTests(unittest.IsolatedAsyncioTestCase):
+class AiByxTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.stack = AsyncExitStack()
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
-        self.path = Path(self.temp) / "freight.sqlite"
+        self.path = Path(self.temp) / "ai_byx.sqlite"
         self.db = Database(self.path)
         self.conversations = ConversationRepository(self.db, 1800)
         await self.conversations.initialize()
@@ -89,7 +89,7 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self.access = AccessPolicy("test_driver", "test_admin")
         self.now = datetime(2026, 11, 11, 10, tzinfo=UTC)
         self.model = ScriptedModel()
-        self.tools = create_freight_tools(self.trips, self.access)
+        self.tools = create_ai_byx_tools(self.trips, self.access)
         self.saver = await self.stack.enter_async_context(
             AsyncSqliteSaver.from_conn_string(str(self.path)),
         )
@@ -102,7 +102,7 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self, *, max_model_calls=6, max_tool_calls=12, timeout=5, model: BaseChatModel | None = None,
         callbacks=(), langfuse=None,
     ):
-        agent = create_freight_agent(
+        agent = create_ai_byx_agent(
             self.model if model is None else model,
             self.saver,
             self.tools,

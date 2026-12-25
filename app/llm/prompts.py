@@ -1,4 +1,4 @@
-PROMPT_VERSION = "freight-v7"
+PROMPT_VERSION = "ai_byx-v7"
 
 AGENT_PROMPT = """
 Ты — Telegram-ассистент для учёта грузоперевозок одного ИП.

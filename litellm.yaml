@@ -134,7 +134,7 @@ litellm_settings:
 router_settings:
   optional_pre_call_checks:
     - enforce_model_rate_limits
-  num_retries: 3
+  num_retries: 0
   fallbacks:
     - qwen4-35b-a3b:
         [

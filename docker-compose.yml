@@ -5,7 +5,7 @@ services:
     env_file:
       - .env
     environment:
-      DB_PATH: /app/data/freight.sqlite
+      DB_PATH: /app/data/${BOT_DB_FILENAME:-ai_byx.sqlite}
     volumes:
       - bot_data:/app/data
     stop_grace_period: 30s
@@ -16,7 +16,7 @@ services:
     depends_on:
       - bot
     entrypoint: ["sqlite_web"]
-    command: ["-H", "0.0.0.0", "-x", "-r", "/data/freight.sqlite"]
+    command: ["-H", "0.0.0.0", "-x", "-r", "/data/${BOT_DB_FILENAME:-ai_byx.sqlite}"]
     ports:
       - "127.0.0.1:8081:8080"
     volumes:

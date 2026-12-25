@@ -10,9 +10,9 @@ from app.bot.connection import create_bot, prepare_bot
 from app.bot.handlers import router
 from app.bot.replies import ReplyDelivery
 from app.config import Settings
-from app.llm.agents import create_freight_agent
+from app.llm.agents import create_ai_byx_agent
 from app.llm.llm import AgentService, create_chat_model
-from app.llm.tools import create_freight_tools
+from app.llm.tools import create_ai_byx_tools
 from app.repositories import ConversationRepository, Database, TripRepository
 from app.tracing import create_langfuse
 
@@ -40,10 +40,10 @@ async def main() -> None:
         dispatcher.include_router(router)
         await prepare_bot(bot)
         async with AsyncSqliteSaver.from_conn_string(str(settings.db_path)) as checkpointer:
-            agent = create_freight_agent(
+            agent = create_ai_byx_agent(
                 model,
                 checkpointer,
-                create_freight_tools(trips, access),
+                create_ai_byx_tools(trips, access),
                 max_model_calls=settings.max_model_calls,
                 max_tool_calls=settings.max_tool_calls,
             )

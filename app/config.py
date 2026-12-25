@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     request_timeout_seconds: float = Field(default=120, gt=0)
     max_model_calls: int = Field(default=6, gt=0, le=30)
     max_tool_calls: int = Field(default=12, gt=0, le=100)
-    db_path: Path = Path("data/freight.sqlite")
+    db_path: Path = Path("data/ai_byx.sqlite")
     session_timeout_seconds: int = Field(default=1800, gt=0)
     timezone: str = "Europe/Moscow"
     langfuse_public_key: SecretStr = Field(min_length=1)

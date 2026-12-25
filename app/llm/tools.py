@@ -23,7 +23,7 @@ def tool_identity(config: RunnableConfig, access: AccessPolicy) -> tuple[Actor, 
     return access.require(user_id, username), chat_id, message_id
 
 
-def create_freight_tools(
+def create_ai_byx_tools(
     trips: TripRepository,
     access: AccessPolicy,
 ) -> list[BaseTool]:

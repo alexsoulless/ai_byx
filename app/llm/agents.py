@@ -17,7 +17,7 @@ class AgentState(MessagesState):
     tool_calls: int
 
 
-def create_freight_agent(
+def create_ai_byx_agent(
     model: BaseChatModel,
     checkpointer: BaseCheckpointSaver,
     tools: list[BaseTool],
@@ -126,4 +126,4 @@ def create_freight_agent(
     graph.add_edge(START, "model")
     graph.add_conditional_edges("model", after_model)
     graph.add_edge("tools", "model")
-    return graph.compile(checkpointer=checkpointer, name="ai_6yx")
+    return graph.compile(checkpointer=checkpointer, name="ai_byx")

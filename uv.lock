@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "ai-6yx"
+name = "ai-byx"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

@@ -1,7 +1,7 @@
 [project]
-name = "ai-6yx"
+name = "ai_byx"
 version = "0.1.0"
-description = "Telegram assistant for freight trip accounting"
+description = "Telegram assistant for trip accounting"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

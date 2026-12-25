@@ -140,7 +140,7 @@ async def llm_message(
     )
     attributes = (
         propagate_attributes(
-            trace_name="ai-6yx",
+            trace_name="ai_byx",
             user_id=str(sender.id),
             metadata={
                 "message_id": telegram_message_key(chat_id, message_id),
