@@ -27,6 +27,7 @@ class TripFields(BaseModel):
     origin: str | None = Field(default=None, min_length=1)
     destination: str | None = Field(default=None, min_length=1)
     customer_name: str | None = Field(default=None, min_length=1)
+    cargo: str | None = Field(default=None, min_length=1, description="Наименование или описание груза")
     planned_loading_date: date | None = None
     planned_unloading_date: date | None = None
     actual_loading_date: date | None = None
@@ -45,7 +46,7 @@ class TripFields(BaseModel):
 
 class Trip(TripFields):
     trip_id: str
-    document_package_number: int = Field(gt=0)
+    document_package_number: int = Field(strict=True, gt=0, le=2**63 - 1)
     driver_username: str
     driver_user_id: int | None = None
     created_at: datetime

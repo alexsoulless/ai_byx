@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -26,6 +27,8 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from litellm import ServiceUnavailableError
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from psycopg import AsyncConnection, sql
+from psycopg.conninfo import make_conninfo
 from pydantic import Field, ValidationError
 
 from app.access import AccessPolicy, Actor, Role
@@ -44,9 +47,33 @@ from app.llm.agents import create_ai_byx_agent
 from app.llm.llm import AgentService, create_chat_model
 from app.llm.prompts import PROMPT_VERSION
 from app.llm.tools import create_ai_byx_tools
+from app.migrate_sqlite import migrate_sqlite
 from app.models import LLMReply, TripFields
 from app.repositories import ConversationRepository, Database, TripRepository
 from app.tracing import create_langfuse
+
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+
+
+def setUpModule():
+    if os.name == "nt":
+        unittest.addModuleCleanup(asyncio.set_event_loop_policy, asyncio.get_event_loop_policy())
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
+class PostgreSQLTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        if not TEST_DATABASE_URL:
+            self.skipTest("TEST_DATABASE_URL is required for PostgreSQL integration tests")
+        self.schema = f"test_{uuid4().hex}"
+        async with await AsyncConnection.connect(TEST_DATABASE_URL) as conn:
+            await conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
+        self.addAsyncCleanup(self.drop_schema)
+        self.conninfo = make_conninfo(TEST_DATABASE_URL, options=f"-c search_path={self.schema}")
+
+    async def drop_schema(self):
+        async with await AsyncConnection.connect(TEST_DATABASE_URL) as conn:
+            await conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self.schema)))
 
 
 class ScriptedModel(BaseChatModel):
@@ -78,26 +105,23 @@ def tool_call(name: str, args: dict, call_id: str = "call-1") -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
-class AiByxTests(unittest.IsolatedAsyncioTestCase):
+class AiByxTests(PostgreSQLTestCase):
     async def asyncSetUp(self):
+        await super().asyncSetUp()
         self.stack = AsyncExitStack()
+        self.addAsyncCleanup(self.stack.aclose)
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.path = Path(self.temp) / "ai_byx.sqlite"
-        self.db = Database(self.path)
+        self.db = Database(self.conninfo)
         self.conversations = ConversationRepository(self.db, 1800)
-        await self.conversations.initialize()
+        await self.db.initialize()
         self.trips = TripRepository(self.db, "test_driver")
         self.access = AccessPolicy("test_driver", "test_admin")
         self.now = datetime(2026, 11, 11, 10, tzinfo=UTC)
         self.model = ScriptedModel()
         self.tools = create_ai_byx_tools(self.trips, self.access)
-        self.saver = await self.stack.enter_async_context(
-            AsyncSqliteSaver.from_conn_string(str(self.path)),
-        )
+        self.saver = await self.stack.enter_async_context(self.db.checkpointer())
         self.service = self.make_service()
-
-    async def asyncTearDown(self):
-        await self.stack.aclose()
 
     def make_service(
         self, *, max_model_calls=6, max_tool_calls=12, timeout=5, model: BaseChatModel | None = None,
@@ -269,11 +293,9 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(same_session, {legacy_session})
         distinct_messages = ("telegram:101:1", "telegram:202:1", "telegram:101:5", "telegram:101:7")
         self.assertEqual(len({turns[key].attributes["session.id"] for key in distinct_messages}), 4)
-        async with (
-            self.db.connect() as db,
-            db.execute("SELECT conversation_id FROM conversation_sessions WHERE chat_id = 101") as cursor,
-        ):
-            new_thread_id = (await cursor.fetchone())[0]
+        async with self.db.connect() as db:
+            cursor = await db.execute("SELECT conversation_id FROM conversation_sessions WHERE chat_id = 101")
+            new_thread_id = (await cursor.fetchone())["conversation_id"]
         self.assertEqual(new_thread_id, f"telegram:101:{turns['telegram:101:7'].attributes['session.id']}")
         first_turn = turns["telegram:101:1"]
         self.assertNotEqual(first_turn.context.trace_id, turns["telegram:101:2"].context.trace_id)
@@ -309,8 +331,8 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         ]
         await self.say("Первый запрос")
         await self.saver.conn.close()
-        self.saver = await self.stack.enter_async_context(AsyncSqliteSaver.from_conn_string(str(self.path)))
-        self.conversations = ConversationRepository(Database(self.path), 9999)
+        self.saver = await self.stack.enter_async_context(Database(self.conninfo).checkpointer())
+        self.conversations = ConversationRepository(Database(self.conninfo), 9999)
         self.service = self.make_service()
         self.now += timedelta(seconds=60)
         await self.say("Продолжим", message=2)
@@ -333,11 +355,9 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.say(user=999)
         self.assertEqual(self.model.seen, [])
-        async with (
-            self.db.connect() as db,
-            db.execute("SELECT COUNT(*) FROM processed_messages") as cursor,
-        ):
-            self.assertEqual((await cursor.fetchone())[0], 0)
+        async with self.db.connect() as db:
+            cursor = await db.execute("SELECT COUNT(*) AS count FROM processed_messages")
+            self.assertEqual((await cursor.fetchone())["count"], 0)
 
     async def test_access_uses_current_username_instead_of_cached_numeric_id(self):
         self.model.replies = [AIMessage(content="Ответ")]
@@ -351,15 +371,16 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_can_create_trip_before_driver_first_message(self):
         self.model.replies = [
-            tool_call("create_trip", {"fields": {"destination": "Казань"}}),
+            tool_call("create_trip", {"fields": {"cargo": "  Пиломатериалы  "}}),
             AIMessage(content="Рейс создан"),
         ]
-        await self.say("Создай рейс водителю", user=202)
+        await self.say("Создай рейс водителю, груз — пиломатериалы", user=202)
         driver = self.access.require(404, "test_driver")
         found = await self.trips.find(actor=driver)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["driver_username"], "test_driver")
         self.assertIsNone(found[0]["driver_user_id"])
+        self.assertEqual(found[0]["cargo"], "Пиломатериалы")
         updated = await self.trips.save(
             actor=driver,
             chat_id=404,
@@ -368,11 +389,12 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             fields=TripFields(price="45000"),
         )
         self.assertEqual(updated.driver_user_id, 404)
+        self.assertEqual(updated.cargo, "Пиломатериалы")
 
     async def test_legacy_id_database_migration_preserves_trip_and_idempotency(self):
         path = Path(self.temp) / "legacy.sqlite"
         fields = TripFields(destination="Казань", price="45000", vat_terms="без НДС")
-        legacy = fields.model_dump(mode="json")
+        legacy = fields.model_dump(mode="json", exclude={"cargo"})
         legacy.update(currency="RUB", payment_terms=None, payment_due_from=None)
         identity = json.dumps([101, 101, 1, "create_trip", None, legacy], sort_keys=True, ensure_ascii=False)
         operation_key = hashlib.sha256(identity.encode()).hexdigest()
@@ -397,8 +419,8 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO trips VALUES (?, ?, ?)", ("TR-EARLIER", 101, json.dumps(earlier)))
             db.execute("CREATE TABLE operations (operation_key TEXT PRIMARY KEY, result TEXT NOT NULL)")
             db.execute("INSERT INTO operations VALUES (?, ?)", (operation_key, json.dumps(legacy)))
-        database = Database(path)
-        trips = TripRepository(database, "@TEST_DRIVER")
+        await migrate_sqlite(path, self.db, driver_username="@TEST_DRIVER")
+        trips = self.trips
         driver = self.access.require(101, "test_driver")
         found = await trips.find(actor=driver)
         self.assertEqual(found[0]["trip_id"], "TR-OLD")
@@ -406,10 +428,12 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(found[0]["driver_username"], "test_driver")
         self.assertEqual(found[0]["price"], "45000.00")
         self.assertEqual(found[0]["vat_terms"], "без НДС")
+        self.assertIsNone(found[0]["cargo"])
         self.assertTrue({"currency", "payment_terms", "payment_due_from"}.isdisjoint(found[1]))
         self.assertEqual([trip["document_package_number"] for trip in found], [2, 1])
-        async with database.connect() as db, db.execute("SELECT result FROM operations") as cursor:
-            result = json.loads((await cursor.fetchone())[0])
+        async with self.db.connect() as db:
+            cursor = await db.execute("SELECT result FROM operations")
+            result = json.loads((await cursor.fetchone())["result"])
             self.assertEqual(result["driver_username"], "test_driver")
             self.assertEqual(result["document_package_number"], 2)
         replay = await trips.save(actor=driver, chat_id=101, message_id=1, fields=fields)
@@ -417,21 +441,62 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         await trips.save(
             actor=driver, chat_id=101, message_id=2, fields=TripFields(comment="Уточнён"), trip_id="TR-EARLIER",
         )
-        async with database.connect() as db, db.execute("SELECT old_value FROM audit_log") as cursor:
-            archived = json.loads((await cursor.fetchone())[0])
+        async with self.db.connect() as db:
+            cursor = await db.execute("SELECT old_value FROM audit_log")
+            archived = json.loads((await cursor.fetchone())["old_value"])
             self.assertEqual(archived["payment_terms"], "10 дней")
             self.assertEqual(archived["payment_due_from"], "выгрузка")
-        # Initializing under another configuration must not reassign migrated trips.
-        changed = TripRepository(Database(path), "another_driver")
+        changed = TripRepository(Database(self.conninfo), "another_driver")
         self.assertEqual(await changed.find(actor=Actor(303, Role.DRIVER, "another_driver")), [])
         admin = self.access.require(202, "test_admin")
         self.assertEqual([trip["document_package_number"] for trip in await changed.find(actor=admin)], [2, 1])
         created = await changed.save(actor=admin, chat_id=202, message_id=1, fields=TripFields(origin="Киров"))
         self.assertEqual(created.document_package_number, 3)
 
+    async def test_checkpoint_migration_preserves_parent_values_and_pending_writes(self):
+        sqlite_path = Path(self.temp) / "checkpoint-source.sqlite"
+        thread_id = f"migration-{uuid4().hex}"
+        async with AsyncSqliteSaver.from_conn_string(str(sqlite_path)) as source_saver:
+            await source_saver.setup()
+            config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": "subgraph"}}
+            checkpoint = {
+                "v": 4,
+                "id": "001",
+                "ts": self.now.isoformat(),
+                "channel_values": {"messages": ["parent-value"], "custom": {"ok": True}},
+                "channel_versions": {"messages": "1", "custom": "1"},
+                "versions_seen": {},
+                "pending_sends": [],
+            }
+            parent_config = await source_saver.aput(
+                config, checkpoint, {"source": "test"}, checkpoint["channel_versions"],
+            )
+            child = {
+                **checkpoint,
+                "id": "002",
+                "channel_values": {"messages": ["child-value"], "custom": {"ok": True}},
+                "channel_versions": {"messages": "2", "custom": "1"},
+            }
+            child_config = await source_saver.aput(parent_config, child, {"source": "test"}, {"messages": "2"})
+            await source_saver.aput_writes(parent_config, [("messages", "pending-value")], "pending-task")
+            expected_parent = await source_saver.aget_tuple(parent_config)
+            expected_child = await source_saver.aget_tuple(child_config)
+
+        counts = await migrate_sqlite(sqlite_path, self.db, driver_username="test_driver")
+        self.assertEqual(counts, {"checkpoints": 2, "checkpoint_writes": 1})
+        parent = await self.saver.aget_tuple(parent_config)
+        latest = await self.saver.aget_tuple(config)
+        self.assertEqual(parent.checkpoint["channel_values"], expected_parent.checkpoint["channel_values"])
+        self.assertEqual(parent.pending_writes, expected_parent.pending_writes)
+        self.assertEqual(latest.config, expected_child.config)
+        self.assertEqual(latest.parent_config, parent_config)
+        self.assertEqual(latest.checkpoint["channel_values"], expected_child.checkpoint["channel_values"])
+        with self.assertRaisesRegex(RuntimeError, "не пуста"):
+            await migrate_sqlite(sqlite_path, self.db, driver_username="test_driver")
+
     async def test_interrupted_delivery_starts_fresh_context_without_replaying(self):
         old = await self.conversations.begin_message(101, 101, 1, self.now)
-        restarted = ConversationRepository(Database(self.path))
+        restarted = ConversationRepository(Database(self.conninfo))
         self.assertIsNone(await restarted.begin_message(101, 101, 1, self.now))
         current = await restarted.begin_message(101, 101, 2, self.now + timedelta(seconds=1))
         self.assertTrue(current.is_new)
@@ -568,7 +633,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("app.bot.replies", level="WARNING"):
                 await llm_message(message, self.service, self.now, delivery)
             if recover_on_restart:
-                self.conversations = ConversationRepository(Database(self.path))
+                self.conversations = ConversationRepository(Database(self.conninfo))
                 await self.conversations.initialize()
                 self.service = self.make_service()
                 delivery = ReplyDelivery(bot, self.conversations, self.access)
@@ -611,7 +676,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_trip_creations_share_one_document_package_sequence(self):
         driver = self.access.require(101, "test_driver")
         admin = self.access.require(202, "test_admin")
-        other = TripRepository(Database(self.path), "test_driver")
+        other = TripRepository(Database(self.conninfo), "test_driver")
         await self.trips.initialize()
         await other.initialize()
         fields = TripFields(destination="Казань")
@@ -629,6 +694,36 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.document_package_number, first.document_package_number)
         third = await self.trips.save(actor=driver, chat_id=101, message_id=2, fields=fields)
         self.assertEqual(third.document_package_number, 3)
+
+    async def test_document_package_sequence_continues_existing_postgres_numbers(self):
+        driver = self.access.require(101, "test_driver")
+        fields = TripFields(destination="Казань")
+        legacy = fields.model_dump(mode="json", exclude={"cargo"}) | {
+            "trip_id": "TR-OLD",
+            "document_package_number": 40,
+            "driver_username": driver.username,
+            "driver_user_id": driver.user_id,
+            "created_at": self.now.isoformat(),
+            "updated_at": self.now.isoformat(),
+        }
+        async with self.db.connect() as db:
+            await db.execute("DROP SEQUENCE trips_document_package_number_seq")
+            await db.execute(
+                "INSERT INTO trips (trip_id, driver_user_id, driver_username, data) VALUES (%s, %s, %s, %s)",
+                ("TR-OLD", driver.user_id, driver.username, json.dumps(legacy)),
+            )
+
+        upgraded = TripRepository(Database(self.conninfo), driver.username)
+        found, = await upgraded.find(actor=driver)
+        self.assertEqual(found["document_package_number"], 40)
+        created = await upgraded.save(actor=driver, chat_id=101, message_id=1, fields=fields)
+        self.assertEqual(created.document_package_number, 41)
+
+        async with self.db.connect() as db:
+            await db.execute("DELETE FROM trips WHERE trip_id = %s", (created.trip_id,))
+        restarted = TripRepository(Database(self.conninfo), driver.username)
+        next_trip = await restarted.save(actor=driver, chat_id=101, message_id=2, fields=fields)
+        self.assertEqual(next_trip.document_package_number, 42)
 
     async def test_reset_command_clears_history_and_keeps_trips(self):
         driver = self.access.require(101, "test_driver")
@@ -660,7 +755,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.say(message=2))
         with self.assertRaises(TimeoutError):
             await self.say("Рейс записан?", message=3)
-        self.conversations = ConversationRepository(Database(self.path))
+        self.conversations = ConversationRepository(Database(self.conninfo))
         self.service = self.make_service()
         await self.say("Проверь рейс", message=4)
         _, opening, answer, first, error, second, timeout, latest = self.model.seen[-1]
@@ -682,7 +777,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         # Leave the claim in processing, as when the process exits during inference.
         with patch.object(self.conversations, "fail_message", new=AsyncMock()), self.assertRaises(RuntimeError):
             await self.say("Первый запрос")
-        self.conversations = ConversationRepository(Database(self.path))
+        self.conversations = ConversationRepository(Database(self.conninfo))
         self.service = self.make_service()
         self.assertIsNone(await self.say())
         await self.say("Продолжим", message=2)
@@ -753,10 +848,10 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.model.replies = [
-            tool_call("update_trip", {"trip_id": trip.trip_id, "fields": {"price": "48000"}}),
+            tool_call("update_trip", {"trip_id": trip.trip_id, "fields": {"price": "48000", "cargo": "Мебель"}}),
             AIMessage(content="Исправил"),
         ]
-        await self.say("Цена 48 тысяч", message=2)
+        await self.say("Цена 48 тысяч, груз — мебель", message=2)
         found = await self.trips.find(
             actor=self.access.require(101, "test_driver"),
             query="КАЗАНЬ",
@@ -765,6 +860,7 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(found[0]["price"], "48000.00")
         self.assertEqual(found[0]["origin"], "Киров")
+        self.assertEqual(found[0]["cargo"], "Мебель")
 
     async def test_agent_finds_trip_by_exact_document_package_number(self):
         actor = self.access.require(101, "test_driver")
@@ -864,6 +960,8 @@ class AiByxTests(unittest.IsolatedAsyncioTestCase):
             ("create_trip", {"fields": {"destination": "Казань", "currency": "RUB"}}),
             ("create_trip", {"fields": {"destination": "Казань", "payment_terms": "10 дней"}}),
             ("create_trip", {"fields": {"destination": "Казань", "payment_due_from": "выгрузка"}}),
+            ("create_trip", {"fields": {"cargo": "  "}}),
+            ("create_trip", {"fields": {"cargo": "Мебель", "document_package_number": 99}}),
         ]
         self.model.replies = [
             AIMessage(content="", tool_calls=[

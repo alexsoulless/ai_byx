@@ -5,23 +5,29 @@ services:
     env_file:
       - .env
     environment:
-      DB_PATH: /app/data/${BOT_DB_FILENAME:-ai_byx.sqlite}
-    volumes:
-      - bot_data:/app/data
+      PGHOST: postgres
+      PGDATABASE: ai_byx
+      PGUSER: ai_byx
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
     stop_grace_period: 30s
 
-  sqlite-web:
-    image: coleifer/sqlite-web:latest
+  postgres:
+    image: postgres:18-alpine
     restart: unless-stopped
-    depends_on:
-      - bot
-    entrypoint: ["sqlite_web"]
-    command: ["-H", "0.0.0.0", "-x", "-r", "/data/${BOT_DB_FILENAME:-ai_byx.sqlite}"]
-    ports:
-      - "127.0.0.1:8081:8080"
+    environment:
+      POSTGRES_DB: ai_byx
+      POSTGRES_USER: ai_byx
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ai_byx", "-d", "ai_byx"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     volumes:
-      # SQLite can create WAL sidecar files even with a read-only connection.
-      - bot_data:/data
+      - bot_postgres_data:/var/lib/postgresql
 
 volumes:
-  bot_data:
+  bot_postgres_data:

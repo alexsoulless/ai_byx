@@ -3,7 +3,6 @@ import logging
 from contextlib import suppress
 
 from aiogram import Dispatcher
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.access import AccessPolicy
 from app.bot.connection import create_bot, prepare_bot
@@ -27,7 +26,7 @@ async def main() -> None:
     settings = Settings()  # pyright: ignore[reportCallIssue]
     model = create_chat_model(settings)
     access = AccessPolicy(settings.driver_telegram_username, settings.admin_telegram_username)
-    database = Database(settings.db_path)
+    database = Database(settings.database_url.get_secret_value())
     conversations = ConversationRepository(database, settings.session_timeout_seconds)
     trips = TripRepository(database, access.driver_username)
     await conversations.initialize()
@@ -38,8 +37,8 @@ async def main() -> None:
     try:
         dispatcher = Dispatcher()
         dispatcher.include_router(router)
-        await prepare_bot(bot)
-        async with AsyncSqliteSaver.from_conn_string(str(settings.db_path)) as checkpointer:
+        async with database.checkpointer() as checkpointer:
+            await prepare_bot(bot)
             agent = create_ai_byx_agent(
                 model,
                 checkpointer,
@@ -82,5 +81,9 @@ async def main() -> None:
             logger.warning("Could not flush Langfuse traces")
 
 
+def run() -> None:
+    asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    run()

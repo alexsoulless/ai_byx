@@ -49,7 +49,7 @@ class ConversationRepository:
         await self.database.initialize()
         async with self.database.connect() as db:
             await db.execute(
-                "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('session_timeout_seconds', ?)",
+                "INSERT INTO app_settings (key, value) VALUES ('session_timeout_seconds', %s) ON CONFLICT DO NOTHING",
                 (str(self.default_timeout_seconds),),
             )
             await db.commit()
@@ -73,9 +73,10 @@ class ConversationRepository:
         await self.initialize()
         now = received_at.astimezone(UTC)
         async with self.database.connect() as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await db.execute("LOCK TABLE processed_messages IN SHARE ROW EXCLUSIVE MODE")
             cursor = await db.execute(
-                "INSERT OR IGNORE INTO processed_messages VALUES (?, ?, ?, ?, ?)",
+                """INSERT INTO processed_messages (chat_id, message_id, user_id, status, created_at)
+                VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
                 (chat_id, message_id, user_id, "done" if control else "processing", now.isoformat()),
             )
             if cursor.rowcount == 0:
@@ -84,31 +85,29 @@ class ConversationRepository:
             # checkpoint can contain pending tool calls and must not be resumed.
             cursor = await db.execute(
                 """UPDATE processed_messages SET status = 'interrupted'
-                WHERE chat_id = ? AND user_id = ? AND message_id != ? AND status = 'processing'
+                WHERE chat_id = %s AND user_id = %s AND message_id != %s AND status = 'processing'
                 RETURNING NOT EXISTS (
                     SELECT 1 FROM unanswered_messages AS u
                     WHERE u.chat_id = processed_messages.chat_id AND u.message_id = processed_messages.message_id
-                )""",
+                ) AS lost_input""",
                 (chat_id, user_id, message_id),
             )
-            lost_input = any(record[0] for record in await cursor.fetchall())
-            async with db.execute(
-                "SELECT * FROM conversation_sessions WHERE chat_id = ? AND user_id = ?",
+            lost_input = any(record["lost_input"] for record in await cursor.fetchall())
+            cursor = await db.execute(
+                "SELECT * FROM conversation_sessions WHERE chat_id = %s AND user_id = %s",
                 (chat_id, user_id),
-            ) as cursor:
-                row = await cursor.fetchone()
-            async with db.execute(
-                "SELECT value FROM app_settings WHERE key = 'session_timeout_seconds'"
-            ) as cursor:
-                timeout = int((await cursor.fetchone())[0])
+            )
+            row = await cursor.fetchone()
+            cursor = await db.execute("SELECT value FROM app_settings WHERE key = 'session_timeout_seconds'")
+            timeout = int((await cursor.fetchone())["value"])
             last = datetime.fromisoformat(row["last_user_at"]) if row else now
             is_new = control == "reset" or row is None or lost_input or (now - last).total_seconds() >= timeout
             conversation_id = self._new_id(chat_id) if is_new else row["conversation_id"]
             await db.execute(
-                """INSERT INTO conversation_sessions VALUES (?, ?, ?, ?, ?)
+                """INSERT INTO conversation_sessions VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                    conversation_id = excluded.conversation_id,
-                    created_at = excluded.created_at, last_user_at = excluded.last_user_at""",
+                    conversation_id = EXCLUDED.conversation_id,
+                    created_at = EXCLUDED.created_at, last_user_at = EXCLUDED.last_user_at""",
                 (
                     chat_id,
                     user_id,
@@ -119,15 +118,15 @@ class ConversationRepository:
             )
             unanswered = ()
             if text is not None:
-                async with db.execute(
+                cursor = await db.execute(
                     """SELECT message_id, text, message_time, checkpoint_id, failure_code
-                    FROM unanswered_messages WHERE conversation_id = ? ORDER BY rowid""",
+                    FROM unanswered_messages WHERE conversation_id = %s ORDER BY position""",
                     (conversation_id,),
-                ) as cursor:
-                    unanswered = tuple(UnansweredMessage(**record) for record in await cursor.fetchall())
+                )
+                unanswered = tuple(UnansweredMessage(**record) for record in await cursor.fetchall())
                 await db.execute(
                     """INSERT INTO unanswered_messages (chat_id, message_id, conversation_id, text, message_time)
-                    VALUES (?, ?, ?, ?, ?)""",
+                    VALUES (%s, %s, %s, %s, %s)""",
                     (chat_id, message_id, conversation_id, text, message_time or now.isoformat()),
                 )
             await db.commit()
@@ -137,8 +136,8 @@ class ConversationRepository:
         """Pin the history before the first unanswered turn can write partial state."""
         async with self.database.connect() as db:
             await db.execute(
-                """UPDATE unanswered_messages SET checkpoint_id = ?
-                WHERE chat_id = ? AND message_id = ? AND checkpoint_id IS NULL""",
+                """UPDATE unanswered_messages SET checkpoint_id = %s
+                WHERE chat_id = %s AND message_id = %s AND checkpoint_id IS NULL""",
                 (checkpoint_id, chat_id, message_id),
             )
             await db.commit()
@@ -155,7 +154,7 @@ class ConversationRepository:
         async with self.database.connect() as db:
             cursor = await db.execute(
                 """UPDATE processed_messages SET status = 'done'
-                WHERE chat_id = ? AND message_id = ? AND status = 'processing'""",
+                WHERE chat_id = %s AND message_id = %s AND status = 'processing'""",
                 (chat_id, message_id),
             )
             if cursor.rowcount == 0:
@@ -163,14 +162,14 @@ class ConversationRepository:
             actor = pending_reply.actor
             if checkpoint_thread_id != conversation_id:
                 await db.execute(
-                    """UPDATE conversation_sessions SET conversation_id = ?
-                    WHERE chat_id = ? AND user_id = ? AND conversation_id = ?""",
+                    """UPDATE conversation_sessions SET conversation_id = %s
+                    WHERE chat_id = %s AND user_id = %s AND conversation_id = %s""",
                     (checkpoint_thread_id, chat_id, actor.user_id, conversation_id),
                 )
-            await db.execute("DELETE FROM unanswered_messages WHERE conversation_id = ?", (conversation_id,))
+            await db.execute("DELETE FROM unanswered_messages WHERE conversation_id = %s", (conversation_id,))
             await db.execute(
                 """INSERT INTO pending_replies (chat_id, message_id, user_id, username, role, thread_id, reply)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s)""",
                 (
                     chat_id, message_id, actor.user_id, actor.username, actor.role.value,
                     pending_reply.thread_id, json.dumps(asdict(pending_reply.reply), ensure_ascii=False),
@@ -183,34 +182,30 @@ class ConversationRepository:
         async with self.database.connect() as db:
             cursor = await db.execute(
                 """UPDATE processed_messages SET status = 'failed'
-                WHERE chat_id = ? AND message_id = ? AND status = 'processing'""",
+                WHERE chat_id = %s AND message_id = %s AND status = 'processing'""",
                 (chat_id, message_id),
             )
             if cursor.rowcount:
                 await db.execute(
-                    "UPDATE unanswered_messages SET failure_code = ? WHERE chat_id = ? AND message_id = ?",
+                    "UPDATE unanswered_messages SET failure_code = %s WHERE chat_id = %s AND message_id = %s",
                     (failure_code, chat_id, message_id),
                 )
             await db.commit()
 
     async def find_due_replies(self) -> list[tuple[int, int]]:
-        async with (
-            self.database.connect() as db,
-            db.execute(
-                "SELECT chat_id, message_id FROM pending_replies WHERE retry_at <= ? ORDER BY chat_id, message_id",
+        async with self.database.connect() as db:
+            cursor = await db.execute(
+                "SELECT chat_id, message_id FROM pending_replies WHERE retry_at <= %s ORDER BY chat_id, message_id",
                 (datetime.now(UTC).isoformat(),),
-            ) as cursor,
-        ):
+            )
             return [(row["chat_id"], row["message_id"]) for row in await cursor.fetchall()]
 
     async def get_due_reply(self, chat_id: int, message_id: int) -> PendingReply | None:
-        async with (
-            self.database.connect() as db,
-            db.execute(
-                "SELECT * FROM pending_replies WHERE chat_id = ? AND message_id = ? AND retry_at <= ?",
+        async with self.database.connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM pending_replies WHERE chat_id = %s AND message_id = %s AND retry_at <= %s",
                 (chat_id, message_id, datetime.now(UTC).isoformat()),
-            ) as cursor,
-        ):
+            )
             row = await cursor.fetchone()
         if row is None:
             return None
@@ -225,11 +220,11 @@ class ConversationRepository:
         async with self.database.connect() as db:
             if next_chunk is None:
                 await db.execute(
-                    "DELETE FROM pending_replies WHERE chat_id = ? AND message_id = ?", (chat_id, message_id),
+                    "DELETE FROM pending_replies WHERE chat_id = %s AND message_id = %s", (chat_id, message_id),
                 )
             else:
                 await db.execute(
-                    "UPDATE pending_replies SET next_chunk = ? WHERE chat_id = ? AND message_id = ?",
+                    "UPDATE pending_replies SET next_chunk = %s WHERE chat_id = %s AND message_id = %s",
                     (next_chunk, chat_id, message_id),
                 )
             await db.commit()
@@ -237,7 +232,7 @@ class ConversationRepository:
     async def defer_reply(self, chat_id: int, message_id: int, retry_at: datetime) -> None:
         async with self.database.connect() as db:
             await db.execute(
-                "UPDATE pending_replies SET retry_at = ? WHERE chat_id = ? AND message_id = ?",
+                "UPDATE pending_replies SET retry_at = %s WHERE chat_id = %s AND message_id = %s",
                 (retry_at.isoformat(), chat_id, message_id),
             )
             await db.commit()

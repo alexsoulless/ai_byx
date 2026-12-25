@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import json
 from datetime import UTC, date, datetime
@@ -14,39 +13,9 @@ class TripRepository:
     def __init__(self, database: Database, driver_username: str) -> None:
         self.database = database
         self.driver_username = normalize_username(driver_username)
-        self._initialized = False
-        self._init_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         await self.database.initialize()
-        async with self._init_lock:
-            if self._initialized:
-                return
-            async with self.database.connect() as db:
-                await db.execute("BEGIN IMMEDIATE")
-                # The previous version supported one configured driver. Bind those
-                # existing records to the configured username without losing history.
-                async with db.execute(
-                    "SELECT trip_id, data FROM trips WHERE driver_username IS NULL"
-                ) as cursor:
-                    legacy_trips = await cursor.fetchall()
-                for row in legacy_trips:
-                    data = json.loads(row["data"])
-                    data["driver_username"] = self.driver_username
-                    trip = Trip.model_validate(data)
-                    data.update(trip.model_dump(mode="json"))
-                    await db.execute(
-                        "UPDATE trips SET driver_username = ?, data = ? WHERE trip_id = ?",
-                        (self.driver_username, json.dumps(data, ensure_ascii=False), trip.trip_id),
-                    )
-                await db.execute(
-                    """UPDATE operations SET result = json_set(result, '$.driver_username', ?)
-                    WHERE json_type(result, '$.trip_id') IS NOT NULL
-                        AND json_type(result, '$.driver_username') IS NULL""",
-                    (self.driver_username,),
-                )
-                await db.commit()
-            self._initialized = True
 
     async def save(
         self,
@@ -74,8 +43,10 @@ class TripRepository:
             raise ValueError("Укажите хотя бы одно известное поле рейса.")
         await self.initialize()
         action = "update_trip" if updating else "create_trip"
-        # Keep retries compatible with keys generated from the old create defaults.
+        # Older create keys included removed defaults and omitted cargo.
         operation_changes = changes if updating else LEGACY_TRIP_FIELD_DEFAULTS | changes
+        if not updating and operation_changes["cargo"] is None:
+            del operation_changes["cargo"]
         identity = json.dumps(
             [actor.user_id, chat_id, message_id, action, trip_id, operation_changes],
             sort_keys=True,
@@ -83,24 +54,24 @@ class TripRepository:
         )
         operation_key = hashlib.sha256(identity.encode()).hexdigest()
         async with self.database.connect() as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await db.execute("LOCK TABLE trips IN SHARE ROW EXCLUSIVE MODE")
             old: Trip | None = None
             old_json: str | None = None
             if trip_id is not None:
-                async with db.execute("SELECT data FROM trips WHERE trip_id = ?", (trip_id,)) as cursor:
-                    row = await cursor.fetchone()
+                cursor = await db.execute("SELECT data FROM trips WHERE trip_id = %s", (trip_id,))
+                row = await cursor.fetchone()
                 if row is None:
                     raise ValueError("Рейс не найден. Уточните идентификатор.")
-                old_json = row[0]
+                old_json = row["data"]
                 old = Trip.model_validate_json(old_json)
                 self._require_access(actor, old)
-            async with db.execute(
-                "SELECT result FROM operations WHERE operation_key = ?",
+            cursor = await db.execute(
+                "SELECT result FROM operations WHERE operation_key = %s",
                 (operation_key,),
-            ) as cursor:
-                prior = await cursor.fetchone()
+            )
+            prior = await cursor.fetchone()
             if prior:
-                return Trip.model_validate_json(prior[0])
+                return Trip.model_validate_json(prior["result"])
             now = datetime.now(UTC)
             if old:
                 data = old.model_dump()
@@ -110,12 +81,11 @@ class TripRepository:
                     data["driver_user_id"] = actor.user_id
                 trip = Trip.model_validate(data)
             else:
-                # The write transaction serializes allocation with other trip creations.
-                async with db.execute("""
-                    SELECT COALESCE(MAX(json_extract(data, '$.document_package_number')), 0) + 1
-                    FROM trips
-                """) as cursor:
-                    (document_package_number,) = await cursor.fetchone()
+                cursor = await db.execute(
+                    "SELECT nextval('trips_document_package_number_seq') AS document_package_number"
+                )
+                row = await cursor.fetchone()
+                document_package_number = row["document_package_number"]
                 trip = Trip(
                     **changes,
                     trip_id=f"TR-{uuid4().hex[:12].upper()}",
@@ -126,19 +96,19 @@ class TripRepository:
                     updated_at=now,
                 )
             await db.execute(
-                """INSERT INTO trips (trip_id, driver_user_id, driver_username, data) VALUES (?, ?, ?, ?)
+                """INSERT INTO trips (trip_id, driver_user_id, driver_username, data) VALUES (%s, %s, %s, %s)
                 ON CONFLICT (trip_id) DO UPDATE SET
-                    driver_user_id = excluded.driver_user_id, data = excluded.data""",
+                    driver_user_id = EXCLUDED.driver_user_id, data = EXCLUDED.data""",
                 (trip.trip_id, trip.driver_user_id, trip.driver_username, trip.model_dump_json()),
             )
             await db.execute(
-                "INSERT INTO operations VALUES (?, ?)",
+                "INSERT INTO operations VALUES (%s, %s)",
                 (operation_key, trip.model_dump_json()),
             )
             await db.execute(
                 """INSERT INTO audit_log
                 (user_id, role, chat_id, message_id, action, object_id, old_value, new_value, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     actor.user_id,
                     actor.role.value,
@@ -172,53 +142,54 @@ class TripRepository:
         conditions: list[str] = []
         parameters: list[Any] = []
         if actor.role != Role.ADMIN:
-            conditions.append("driver_username = ?")
+            conditions.append("driver_username = %s")
             parameters.append(actor.username)
         if trip_id:
-            conditions.append("trip_id = ?")
+            conditions.append("trip_id = %s")
             parameters.append(trip_id)
         if document_package_number is not None:
             if not 0 < document_package_number < 2**63:
                 raise ValueError("Укажите допустимый положительный номер комплекта документации.")
-            conditions.append("json_extract(data, '$.document_package_number') = ?")
+            conditions.append("(data::jsonb ->> 'document_package_number')::bigint = %s")
             parameters.append(document_package_number)
         if query.strip():
-            # Unicode casefold is performed by SQLite through this local function.
             conditions.append(
-                "instr(casefold(COALESCE(json_extract(data, '$.origin'), '') || ' ' || "
-                "COALESCE(json_extract(data, '$.destination'), '') || ' ' || "
-                "COALESCE(json_extract(data, '$.customer_name'), '')), ?) > 0"
+                "strpos(casefold((COALESCE(data::jsonb ->> 'origin', '') || ' ' || "
+                "COALESCE(data::jsonb ->> 'destination', '') || ' ' || "
+                "COALESCE(data::jsonb ->> 'customer_name', '')) COLLATE pg_unicode_fast), "
+                "casefold(%s COLLATE pg_unicode_fast)) > 0"
             )
-            parameters.append(query.strip().casefold())
+            parameters.append(query.strip())
         if date_from:
-            conditions.append("json_extract(data, '$.planned_loading_date') >= ?")
+            conditions.append("data::jsonb ->> 'planned_loading_date' >= %s")
             parameters.append(date_from.isoformat())
         if date_to:
-            conditions.append("json_extract(data, '$.planned_loading_date') <= ?")
+            conditions.append("data::jsonb ->> 'planned_loading_date' <= %s")
             parameters.append(date_to.isoformat())
         async with self.database.connect() as db:
             if after_trip_id is not None:
-                async with db.execute(
-                    "SELECT json_extract(data, '$.created_at') AS created_at, driver_username "
-                    "FROM trips WHERE trip_id = ?",
+                cursor = await db.execute(
+                    "SELECT data::jsonb ->> 'created_at' AS created_at, driver_username "
+                    "FROM trips WHERE trip_id = %s",
                     (after_trip_id,),
-                ) as cursor:
-                    anchor = await cursor.fetchone()
+                )
+                anchor = await cursor.fetchone()
                 if anchor is None or (actor.role != Role.ADMIN and anchor["driver_username"] != actor.username):
                     raise ValueError("Продолжение поиска недоступно. Начните поиск заново.")
-                conditions.append("(json_extract(data, '$.created_at'), trip_id) < (?, ?)")
+                conditions.append(
+                    "((data::jsonb ->> 'created_at') COLLATE \"C\", trip_id COLLATE \"C\") < (%s, %s)"
+                )
                 parameters.extend((anchor["created_at"], after_trip_id))
 
             where = " AND ".join(conditions) or "1 = 1"
             parameters.append(max(1, min(limit, 50)))
-            await db.create_function("casefold", 1, str.casefold)
-            async with db.execute(
+            cursor = await db.execute(
                 f"SELECT data FROM trips WHERE {where} "
-                "ORDER BY json_extract(data, '$.created_at') DESC, trip_id DESC LIMIT ?",
+                "ORDER BY data::jsonb ->> 'created_at' COLLATE \"C\" DESC, trip_id COLLATE \"C\" DESC LIMIT %s",
                 parameters,
-            ) as cursor:
-                rows = await cursor.fetchall()
-        return [Trip.model_validate_json(row[0]).model_dump(mode="json") for row in rows]
+            )
+            rows = await cursor.fetchall()
+        return [Trip.model_validate_json(row["data"]).model_dump(mode="json") for row in rows]
 
     @staticmethod
     def _require_access(actor: Actor, trip: Trip) -> None:
